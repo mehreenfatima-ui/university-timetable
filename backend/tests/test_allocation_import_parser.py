@@ -1,0 +1,419 @@
+import asyncio
+import io
+import sys
+import types
+from pathlib import Path
+
+import pytest
+from beanie import PydanticObjectId
+from fastapi import UploadFile
+from openpyxl import Workbook
+
+from app.core.exceptions import AllocationImportServiceError
+from app.models.base import Weekday
+from app.models.imports import AllocationComponentType, ImportFormat
+from app.services.allocation_import.parser import (
+    AllocationFileRole,
+    AllocationWorkbookParser,
+)
+from app.services.allocation_import.storage import AllocationFileStorage
+
+
+def _parse(
+    parser: AllocationWorkbookParser,
+    path: Path,
+    source_format: ImportFormat,
+    *,
+    role: AllocationFileRole = AllocationFileRole.DEPARTMENT,
+):
+    return parser.parse(
+        path,
+        source_format,
+        department_id=PydanticObjectId(),
+        academic_term_id=PydanticObjectId(),
+        content_sha256="a" * 64,
+        role=role,
+    )
+
+
+def _make_xlsx(path: Path) -> None:
+    workbook = Workbook()
+    first = workbook.active
+    first.title = "Semester One"
+    first.merge_cells("A1:J1")
+    first["A1"] = "Teacher Allocation"
+    first.append(
+        [
+            "Semester",
+            "Program",
+            "Section",
+            "Course Name",
+            "Course Code",
+            "Teacher",
+            "Credits",
+            "Room",
+            "Day",
+            "Start Time",
+        ]
+    )
+    first.append(
+        [
+            "Semester 1",
+            "BSCS",
+            "A",
+            "Object Oriented Programming",
+            "CS201",
+            "A. Teacher",
+            "4(2+2)",
+            "Lab 2",
+            "Mon",
+            "9:00 AM",
+        ]
+    )
+    first["K2"] = "End Time"
+    first["K3"] = "10:30 AM"
+    first["L2"] = "Duration"
+    first["L3"] = "90 min"
+
+    second = workbook.create_sheet("Semester Two")
+    second.append(
+        ["Course", "Course Code", "Teacher", "Credit Hours", "Semester"]
+    )
+    second.append(["Programming", "CS101", None, "3(3+0)", "2"])
+    workbook.save(path)
+
+
+def test_csv_header_detection_credit_split_and_incomplete_rows(tmp_path):
+    path = tmp_path / "allocations.csv"
+    path.write_text(
+        "Teacher Allocation,,,,\n"
+        "Semester,Course Name,Course Code,Teacher,Credits\n"
+        "1,Object Oriented Programming,CS201,A. Teacher,4(2+2)\n"
+        "2,Programming,CS101,,3(3+0)\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    assert result.sheet_count == 1
+    assert len(result.rows) == 3
+    theory, lab, incomplete = result.rows
+    assert theory.normalized_values["course_credit_hours"] == 4
+    assert theory.normalized_values["component_credit_hours"] == 2
+    assert theory.normalized_values["component_type"] == AllocationComponentType.THEORY
+    assert lab.normalized_values["component_credit_hours"] == 2
+    assert lab.normalized_values["component_type"] == AllocationComponentType.LAB
+    assert theory.source_row == 3
+    assert theory.raw_extracted_values["Credits"] == "4(2+2)"
+    assert incomplete.normalized_values["semester_number"] == 2
+    assert any(
+        issue.code == "incomplete_allocation_row"
+        for issue in incomplete.validation_issues
+    )
+
+
+def test_department_role_preserves_allocation_rows_without_match_identifiers(tmp_path):
+    path = tmp_path / "missing_match_identifiers.csv"
+    path.write_text(
+        "Course Name,Course Code,Teacher,Credits\n"
+        ",,Dr X,3\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    assert len(result.rows) == 1
+    assert result.rows[0].normalized_values["course_name"] is None
+    assert result.rows[0].normalized_values["course_code"] is None
+    assert any(
+        issue.code == "incomplete_allocation_row"
+        for issue in result.rows[0].validation_issues
+    )
+
+
+def test_department_role_accepts_subject_name_without_course_code_column(tmp_path):
+    path = tmp_path / "subject_only_department.csv"
+    path.write_text(
+        "Subject Name,Teacher,Credits\n"
+        "Programming,Dr X,3\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    assert len(result.rows) == 1
+    assert result.rows[0].normalized_values["course_name"] == "Programming"
+    assert result.rows[0].normalized_values["course_code"] is None
+
+
+def test_hall_role_parses_room_records_without_department_fields(tmp_path):
+    path = tmp_path / "hall_allocations.csv"
+    path.write_text(
+        "Subject Name,Course Code,Hall Number\n"
+        "Object Oriented Programming,CS201,Lab 2\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(
+        AllocationWorkbookParser(),
+        path,
+        ImportFormat.CSV,
+        role=AllocationFileRole.HALL,
+    )
+
+    assert result.rows == ()
+    assert result.parser_warnings == ()
+    assert len(result.hall_rows) == 1
+    assert result.hall_rows[0].course_code == "CS201"
+    assert result.hall_rows[0].subject_name == "Object Oriented Programming"
+    assert result.hall_rows[0].room_label == "Lab 2"
+    assert result.hall_rows[0].raw_extracted_values["Hall Number"] == "Lab 2"
+
+
+def test_hall_role_accepts_course_code_and_room_without_subject_name(tmp_path):
+    path = tmp_path / "hall_allocations.csv"
+    path.write_text(
+        "Course Code,Room Number\nCS201,Lab 2\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(
+        AllocationWorkbookParser(),
+        path,
+        ImportFormat.CSV,
+        role=AllocationFileRole.HALL,
+    )
+
+    assert len(result.hall_rows) == 1
+    assert result.hall_rows[0].course_code == "CS201"
+    assert result.hall_rows[0].subject_name is None
+    assert result.hall_rows[0].room_label == "Lab 2"
+    assert result.hall_rows[0].raw_extracted_values["Room Number"] == "Lab 2"
+
+
+def test_xlsx_multiple_sheets_merged_title_and_fixed_schedule_values(tmp_path):
+    path = tmp_path / "allocations.xlsx"
+    _make_xlsx(path)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLSX)
+
+    assert result.sheet_count == 2
+    assert len(result.rows) == 3
+    first_components = result.rows[:2]
+    assert {row.source_sheet for row in first_components} == {"Semester One"}
+    assert first_components[0].normalized_values["semester_number"] == 1
+    assert first_components[0].normalized_values["program_label"] == "BSCS"
+    assert first_components[0].normalized_values["room_label"] == "Lab 2"
+    assert first_components[0].normalized_values["fixed_weekday"] == Weekday.MONDAY
+    assert first_components[0].normalized_values["fixed_start_minute"] == 540
+    assert first_components[0].normalized_values["fixed_end_minute"] == 630
+    assert first_components[0].normalized_values["duration_minutes"] == 90
+    assert result.rows[2].source_sheet == "Semester Two"
+
+
+def test_ambiguous_values_are_preserved_with_warnings(tmp_path):
+    path = tmp_path / "ambiguous.csv"
+    path.write_text(
+        "Course Name,Course Code,Teacher,Credits,Day,Start Time,End Time\n"
+        "Math,M101,Dr X,3 theory + lab,Monsoon,soon,11:00\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    row = result.rows[0]
+    assert row.normalized_values["credit_notation"] == "3 theory + lab"
+    assert row.normalized_values["course_credit_hours"] is None
+    assert row.normalized_values["fixed_weekday"] is None
+    assert row.normalized_values["fixed_start_minute"] is None
+    assert row.normalized_values["fixed_end_minute"] is None
+    assert {issue.code for issue in row.validation_issues} >= {
+        "ambiguous_credit_notation",
+        "ambiguous_weekday",
+        "ambiguous_time",
+        "incomplete_fixed_time",
+    }
+
+
+def test_unrecognized_sheet_rows_remain_visible(tmp_path):
+    path = tmp_path / "unmapped.csv"
+    path.write_text("Allocation list\nvalue 1,value 2\n", encoding="utf-8")
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    assert len(result.rows) == 2
+    assert all(
+        any(issue.code == "header_not_detected" for issue in row.validation_issues)
+        for row in result.rows
+    )
+    assert result.rows[1].raw_extracted_values == {
+        "column_1": "value 1",
+        "column_2": "value 2",
+    }
+
+
+def test_xls_sheet_parser_uses_xlrd_workbook_api(tmp_path, monkeypatch):
+    path = tmp_path / "allocations.xls"
+    path.write_bytes(b"synthetic xls")
+
+    class FakeCell:
+        def __init__(self, value):
+            self.value = value
+            self.ctype = 1
+
+    class FakeSheet:
+        name = "Legacy"
+        nrows = 2
+        ncols = 4
+        merged_cells = []
+
+        def __init__(self):
+            self.rows = [
+                ["Course Name", "Course Code", "Teacher", "Credits"],
+                ["Physics", "PHY1", "Dr X", "3(2+1)"],
+            ]
+
+        def cell(self, row, column):
+            return FakeCell(self.rows[row][column])
+
+    class FakeWorkbook:
+        datemode = 0
+
+        def __init__(self):
+            self.sheet = FakeSheet()
+
+        def sheets(self):
+            return [self.sheet]
+
+        def release_resources(self):
+            return None
+
+    fake_xlrd = types.SimpleNamespace(
+        XLRDError=ValueError,
+        XL_CELL_DATE=3,
+        open_workbook=lambda **_: FakeWorkbook(),
+    )
+    monkeypatch.setitem(sys.modules, "xlrd", fake_xlrd)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLS)
+
+    assert len(result.rows) == 2
+    assert result.rows[0].normalized_values["course_name"] == "Physics"
+
+
+def test_storage_generates_opaque_name_and_hashes_bounded_csv(tmp_path):
+    async def run():
+        payload = b"Course Name,Course Code,Teacher\nMath,M101,Dr X\n"
+        storage = AllocationFileStorage(tmp_path, max_upload_bytes=100)
+        upload = UploadFile(
+            filename=r"C:\fakepath\allocations.csv",
+            file=io.BytesIO(payload),
+        )
+
+        stored = await storage.store(upload)
+
+        assert stored.original_filename == "allocations.csv"
+        assert stored.size_bytes == len(payload)
+        assert len(stored.sha256) == 64
+        assert stored.storage_key.endswith(".csv")
+        assert storage.resolve(stored.storage_key).read_bytes() == payload
+
+    asyncio.run(run())
+
+
+def test_storage_rejects_unsupported_and_mismatched_content(tmp_path):
+    async def run():
+        storage = AllocationFileStorage(tmp_path, max_upload_bytes=1000)
+        unsupported = UploadFile(
+            filename="allocation.docx",
+            file=io.BytesIO(b"data"),
+        )
+        mismatch = UploadFile(
+            filename="allocation.xlsx",
+            file=io.BytesIO(b"not an xlsx"),
+        )
+
+        with pytest.raises(AllocationImportServiceError) as unsupported_error:
+            await storage.store(unsupported)
+        with pytest.raises(AllocationImportServiceError) as mismatch_error:
+            await storage.store(mismatch)
+
+        assert unsupported_error.value.status_code == 415
+        assert mismatch_error.value.status_code == 422
+        assert list(tmp_path.iterdir()) == []
+
+    asyncio.run(run())
+
+
+def test_storage_enforces_size_and_cleans_temporary_file(tmp_path):
+    async def run():
+        storage = AllocationFileStorage(tmp_path, max_upload_bytes=8)
+        upload = UploadFile(
+            filename="allocation.csv",
+            file=io.BytesIO(b"Course,Teacher\nMath,Dr X\n"),
+        )
+
+        with pytest.raises(AllocationImportServiceError) as error:
+            await storage.store(upload)
+
+        assert error.value.status_code == 413
+        assert list(tmp_path.iterdir()) == []
+
+    asyncio.run(run())
+
+
+def test_parser_handles_repeated_headers_context_and_credit_without_header(tmp_path):
+    path = tmp_path / "multi_table_allocations.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "CS Allocation"
+    sheet.append(["Course Allocation BS Computer Science"])
+    sheet.append(["Semester 1 Session Fall 2026"])
+    sheet.append(["No", "Course Code", "Course Name", "Cred Hr", "Teacher Name"])
+    sheet.append([1, "CS101", "Programming", "4(3-1)", "Dr A"])
+    sheet.append(["Semester 3 Fall 2026"])
+    sheet.append(["No", "Course Code", "Course Name", None, "Teacher Name"])
+    sheet.append([1, "CS301", "Data Structures", "3(3-0)", "Dr B"])
+    workbook.save(path)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLSX)
+
+    assert len(result.rows) == 3
+    first = next(row for row in result.rows if row.source_row == 4)
+    second = next(row for row in result.rows if row.source_row == 7)
+    assert first.normalized_values["program_label"] == "BS Computer Science"
+    assert first.normalized_values["semester_number"] == 1
+    assert first.normalized_values["course_credit_hours"] == 4
+    assert second.normalized_values["semester_number"] == 3
+    assert second.normalized_values["course_credit_hours"] == 3
+
+
+def test_credit_parser_accepts_hyphen_notation_and_non_credit():
+    parser = AllocationWorkbookParser()
+    issues = []
+    assert parser._parse_credit("4(3-1)", issues) == (4, 3, 1)
+    assert parser._parse_credit("N-C", issues) == (0, None, None)
+    assert issues == []
+
+
+def test_parser_excludes_explicitly_mismatched_historical_sheet(tmp_path):
+    path = tmp_path / "fall_2026_with_old_sheet.xlsx"
+    workbook = Workbook()
+    current = workbook.active
+    current.title = "Current"
+    current.append(["Course Offering and Allocation for Fall 2026"])
+    current.append(["Course Code", "Course Name", "Cred Hr"])
+    current.append(["CS101", "Programming", "3(3-0)"])
+
+    historical = workbook.create_sheet("Old Allied List")
+    historical.append(["Spring Semester 2023"])
+    historical.append(["Course Code", "Course Name", "Cred Hr"])
+    historical.append(["CS201", "Old Course", "3(3-0)"])
+    workbook.save(path)
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.XLSX)
+
+    assert result.sheet_count == 1
+    assert len(result.rows) == 1
+    assert result.rows[0].normalized_values["course_code"] == "CS101"
+    assert any("Spring 2023" in warning for warning in result.parser_warnings)
